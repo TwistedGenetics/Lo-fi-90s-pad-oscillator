@@ -32,14 +32,19 @@
  *     the Cortex-A7 and crackled: v1.0.0)
  *   - no `?:` min/max patterns or stored compare masks in the sample loops:
  *     GCC 10 turns those into four scalar compares on ARM
- *   - saws are DPW (differentiated parabola), sines are refined parabolas,
- *     no tables, no divides in the sample loop, no memory allocation
+ *   - saws are naive ramps whose jumps get band-limited steps (minBLEP: a
+ *     static 8-tap x 128-phase minimum-phase table made offline by
+ *     tools/gen_minblep.py, core/minblep_table.h), added by a short scalar
+ *     pass per lane that skips from one wrap to the next; sines are refined
+ *     parabolas, no divides in the sample loop, no memory allocation
  *   - a timbre whose weight is zero on every lane is not computed at all,
  *     and the second ensemble copy is skipped while ENSEMBLE is 0
  */
 
 #include <stdint.h>
 #include <string.h>
+
+#include "minblep_table.h"
 
 namespace dpads {
 
@@ -179,18 +184,48 @@ template <class V> static DP_INLINE V sin2pi(V t) {
   return -s;
 }
 
-// DPW saw: rising saw from the parabola's first difference.
-// prev holds the last parabola value; inv4w = 1 / (4 * phase increment).
-template <class V> static DP_INLINE V dpwSaw(V t, V &prev, V inv4w) {
-  const V s = 2.f * t - 1.f;
-  const V p = s * s;
-  const V y = (p - prev) * inv4w;
-  prev = p;
-  return y;
-}
-template <class V> static DP_INLINE V parab(V t) {
-  const V s = 2.f * t - 1.f;
-  return s * s;
+// Band-limited steps for one lane of one falling saw (1 - 2u jumps by +2 when
+// u wraps). u (stride N) is the lane's phase at each sample, u0 at the sample
+// before. Each wrap adds (2 x amp) x the step's residual into b (stride N, from
+// the sample after the jump); amp = a0 + i da at sample i. A phase running
+// backwards over the edge (a PW sweep) is a jump of -2. lo / hi bound the phase
+// step per sample: while it can't wrap yet, whole runs of samples are skipped.
+__attribute__((noinline)) static void blepScan(float *b, int N, const float *u, float u0, float lo, float hi,
+                                               float a0, float da, int n) {
+  float prev = u0;
+  const float inv = 1.f / (hi * 1.001f + 1e-7f);
+  const bool skip = lo > 0.f;
+  for (int i = 0; i < n;) {
+    if (skip) {
+      const float m = (1.f - prev) * inv;
+      const int k = m < 64.f ? (int)m - 1 : 64;
+      if (k > 0) {
+        i += k;
+        if (i >= n) break;
+        prev = u[(i - 1) * N];
+      }
+    }
+    const float cur = u[i * N];
+    const float dl = cur - prev;
+    float d = 0.f, before = 0.f;
+    if (dl < -0.5f) {
+      d = 2.f;
+      before = cur / (dl + 1.f);
+    } else if (dl > 0.5f) {
+      d = -2.f;
+      before = (1.f - cur) / (1.f - dl);
+    }
+    if (d != 0.f) {
+      d *= a0 + (float)i * da;
+      int q = (int)(before * (float)kMinBlepPhases + 0.5f);  // nearest of 128 phases
+      q = q < 0 ? 0 : (q > kMinBlepPhases ? kMinBlepPhases : q);
+      const float *r = kMinBlep[q];
+      float *o = b + i * N;
+      for (int k = 0; k < kMinBlepTaps; ++k) o[k * N] += d * r[k];
+    }
+    prev = cur;
+    ++i;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -292,6 +327,8 @@ class PadEngine {
     for (int f = 0; f < 3; ++f) sv1_[f] = sv2_[f] = z;
     tone_lp_ = hiss_lp_ = hval_ = sm1_ = sm2_ = dcx_ = dcy_ = z;
     hacc_ = splat<V>(1.f);
+    memset(blep_acc_, 0, sizeof blep_acc_);
+    memset(blep_cho_, 0, sizeof blep_cho_);
     for (int j = 0; j < N; ++j) reseed_[j] = true;
   }
 
@@ -338,6 +375,10 @@ class PadEngine {
     lset(dcx_, lane, 0.f);
     lset(dcy_, lane, 0.f);
     lset(hacc_, lane, 1.f);
+    for (int i = 0; i < kMinBlepTaps; ++i) {  // no step tails from an old note
+      lset(blep_acc_[i], lane, 0.f);
+      lset(blep_cho_[i], lane, 0.f);
+    }
     reseed_[lane] = true;
   }
 
@@ -530,9 +571,9 @@ class PadEngine {
       const V g0 = c == 0 ? z_.ca : z_.cb;
       const V g1 = c == 0 ? e.ca : e.cb;
 
-      // DPW history: the parabola one sample back (the last sample of the
-      // previous buffer). Primed every buffer, so it's always valid, even for
-      // a part that was skipped last buffer.
+      // t one sample back (the last sample of the previous buffer), for the
+      // band-limited steps. Worked out every buffer, so it's always valid,
+      // even for a part that was skipped last buffer.
       V tPrev;
       {
         const V ph = ph_[c];
@@ -552,17 +593,24 @@ class PadEngine {
         ph_[c] = ph;
       }
 
-      // pass: falling DPW saw (STRINGS; kept in sawb for ANALOG and CHOIR).
-      // Falling, so its fundamental is in phase with the sines and crossfades
-      // between neighbouring timbres don't cancel.
+      // Naive falling saws 1 - 2u (+ off: the minBLEP steps land
+      // kMinBlepDelay samples late on average, which would leave the ramp
+      // 2 x delay x its step above centre; this lowers it back, DC 0). Falling,
+      // so the fundamental is in phase with the sines and crossfades between
+      // neighbouring timbres don't cancel. Their jumps are added afterwards.
+      const V off = (4.f * kMinBlepDelay) * wsub;  // t steps 2 wsub per sample
+      (void)inv;
+      V kS0 = zero, dkS = zero, kA0 = zero, dkA = zero, kC0 = zero, dkC = zero;
+      V *const ub = buf_u_, *const u3b = buf_u3_;
+
+      // pass: STRINGS saw (kept in sawb for ANALOG and CHOIR)
       if (needSaw) {
         V k = g0 * z_.w[Params::kTStrings];
         const V dk = (g1 * e.w[Params::kTStrings] - k) * inv_n;
-        V prev = parab(tPrev);
+        kS0 = k;
+        dkS = dk;
         for (uint32_t s = 0; s < n; ++s) {
-          const V p = parab(tb[s]);
-          const V saw = (prev - p) * inv;
-          prev = p;
+          const V saw = 1.f - 2.f * tb[s] + off;
           sawb[s] = saw;
           acc[s] = acc[s] + k * saw;
           k = k + dk;
@@ -570,16 +618,18 @@ class PadEngine {
       }
 
       // pass: ANALOG = saw + PWM pulse (saw minus a phase-shifted saw)
+      V dpw = zero;
       if (needAna) {
         V k = g0 * z_.w[Params::kTAnalog];
         const V dk = (g1 * e.w[Params::kTAnalog] - k) * inv_n;
+        kA0 = k;
+        dkA = dk;
         V pw = pw_z_;
-        const V dpw = (pwE - pw_z_) * inv_n;
-        V prev = parab(wrap1(tPrev + pw));
+        dpw = (pwE - pw_z_) * inv_n;
         for (uint32_t s = 0; s < n; ++s) {
-          const V p = parab(wrap1(tb[s] + pw));
-          const V s2 = (prev - p) * inv;
-          prev = p;
+          const V u = wrap1(tb[s] + pw);
+          ub[s] = u;
+          const V s2 = 1.f - 2.f * u + off;
           acc[s] = acc[s] + k * (1.1f * sawb[s] - 0.5f * s2);
           k = k + dk;
           pw = pw + dpw;
@@ -590,13 +640,39 @@ class PadEngine {
       if (needCho) {
         V k = g0;
         const V dk = (g1 - g0) * inv_n;
-        V prev = parab(wrap1(tPrev + 0.25f));
+        kC0 = k;
+        dkC = dk;
         for (uint32_t s = 0; s < n; ++s) {
-          const V p = parab(wrap1(tb[s] + 0.25f));
-          const V s3 = (prev - p) * inv;
-          prev = p;
-          cho[s] = cho[s] + k * (sawb[s] - s3);
+          const V u = wrap1(tb[s] + 0.25f);
+          u3b[s] = u;
+          cho[s] = cho[s] + k * (sawb[s] - (1.f - 2.f * u + off));
           k = k + dk;
+        }
+      }
+
+      // the saws' jumps, band-limited, per lane: into blep_acc_ (STRINGS,
+      // ANALOG) and blep_cho_ (CHOIR, which still goes through the formants)
+      if (needSaw) {
+        float *const ba = (float *)blep_acc_, *const bc = (float *)blep_cho_;
+        for (int j = 0; j < N; ++j) {
+          if (!live[j]) continue;
+          const float w = 2.f * lget(wsub, j);
+          const float t0 = lget(tPrev, j);
+          const float aS = lget(kS0, j) + 1.1f * lget(kA0, j), daS = lget(dkS, j) + 1.1f * lget(dkA, j);
+          if (aS != 0.f || daS != 0.f) blepScan(ba + j, N, (const float *)tb + j, t0, w, w, aS, daS, (int)n);
+          if (needAna) {
+            const float p0 = lget(pw_z_, j), dp = lget(dpw, j), adp = dp < 0.f ? -dp : dp;
+            float u0 = t0 + p0;
+            u0 = u0 >= 1.f ? u0 - 1.f : (u0 < 0.f ? u0 + 1.f : u0);
+            blepScan(ba + j, N, (const float *)ub + j, u0, w - adp, w + adp, -0.5f * lget(kA0, j),
+                     -0.5f * lget(dkA, j), (int)n);
+          }
+          if (needCho) {
+            float u0 = t0 + 0.25f;
+            u0 = u0 >= 1.f ? u0 - 1.f : u0;
+            blepScan(bc + j, N, (const float *)tb + j, t0, w, w, lget(kC0, j), lget(dkC, j), (int)n);
+            blepScan(bc + j, N, (const float *)u3b + j, u0, w, w, -lget(kC0, j), -lget(dkC, j), (int)n);
+          }
         }
       }
 
@@ -633,6 +709,10 @@ class PadEngine {
         }
       }
     }
+
+    for (uint32_t s = 0; s < n; ++s) acc[s] = acc[s] + blep_acc_[s];
+    if (needCho)
+      for (uint32_t s = 0; s < n; ++s) cho[s] = cho[s] + blep_cho_[s];
 
     // keep copy B's phase moving while it's skipped, so it re-enters freely
     if (!runB) ph_[1] = fracp(ph_[1] + (float)n * wsubB);
@@ -736,6 +816,11 @@ class PadEngine {
 
     z_ = e;
     pw_z_ = pwE;
+    // the band-limited steps' tails carry into the next buffer
+    memmove(blep_acc_, blep_acc_ + n, sizeof(V) * kMinBlepTaps);
+    memset(blep_acc_ + kMinBlepTaps, 0, sizeof(V) * n);
+    memmove(blep_cho_, blep_cho_ + n, sizeof(V) * kMinBlepTaps);
+    memset(blep_cho_ + kMinBlepTaps, 0, sizeof(V) * n);
   }
 
   static DP_INLINE void lset_u(uint32_t &x, int, uint32_t v) { x = v; }
@@ -769,6 +854,9 @@ class PadEngine {
 
   // per-buffer work space (one buffer is at most 64 samples)
   V buf_acc_[64], buf_t_[64], buf_ph_[64], buf_saw_[64], buf_cho_[64];
+  V buf_u_[64], buf_u3_[64];  // the PWM / choir pulses' second phases
+  // band-limited step corrections: this buffer, then the tail into the next
+  V blep_acc_[64 + kMinBlepTaps], blep_cho_[64 + kMinBlepTaps];
 };
 
 typedef PadEngine<float> DustyPads1;

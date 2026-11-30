@@ -5,3 +5,5 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 c++ -O2 -std=c++17 -Wall -Wextra -I core test/render.cc -o test/render
 ./test/render
+c++ -O2 -std=c++17 -Wall -Wextra -I core test/alias.cc -o test/alias
+./test/alias

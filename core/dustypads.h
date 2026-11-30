@@ -327,8 +327,8 @@ class PadEngine {
     for (int f = 0; f < 3; ++f) sv1_[f] = sv2_[f] = z;
     tone_lp_ = hiss_lp_ = hval_ = sm1_ = sm2_ = dcx_ = dcy_ = z;
     hacc_ = splat<V>(1.f);
-    memset(blep_acc_, 0, sizeof blep_acc_);
-    memset(blep_cho_, 0, sizeof blep_cho_);
+    memset(carry_acc_, 0, sizeof carry_acc_);
+    memset(carry_cho_, 0, sizeof carry_cho_);
     for (int j = 0; j < N; ++j) reseed_[j] = true;
   }
 
@@ -376,8 +376,8 @@ class PadEngine {
     lset(dcy_, lane, 0.f);
     lset(hacc_, lane, 1.f);
     for (int i = 0; i < kMinBlepTaps; ++i) {  // no step tails from an old note
-      lset(blep_acc_[i], lane, 0.f);
-      lset(blep_cho_[i], lane, 0.f);
+      lset(carry_acc_[i], lane, 0.f);
+      lset(carry_cho_[i], lane, 0.f);
     }
     reseed_[lane] = true;
   }
@@ -497,6 +497,13 @@ class PadEngine {
   void renderBlock(const bool *live, V *out, uint32_t n) {
     const float dt = (float)n * kInvSR;
     const float inv_n = 1.f / (float)n;
+
+    // band-limited steps: this engine's carried tails go in front of the
+    // (shared) work buffers
+    memcpy(blep_acc_, carry_acc_, sizeof carry_acc_);
+    memset(blep_acc_ + kMinBlepTaps, 0, sizeof(V) * n);
+    memcpy(blep_cho_, carry_cho_, sizeof carry_cho_);
+    memset(blep_cho_ + kMinBlepTaps, 0, sizeof(V) * n);
 
     Ctl e;
     V wsubA, wsubB, invA, invB, pwE, toneA, incV, stepV, invStepV, smA;
@@ -817,10 +824,8 @@ class PadEngine {
     z_ = e;
     pw_z_ = pwE;
     // the band-limited steps' tails carry into the next buffer
-    memmove(blep_acc_, blep_acc_ + n, sizeof(V) * kMinBlepTaps);
-    memset(blep_acc_ + kMinBlepTaps, 0, sizeof(V) * n);
-    memmove(blep_cho_, blep_cho_ + n, sizeof(V) * kMinBlepTaps);
-    memset(blep_cho_ + kMinBlepTaps, 0, sizeof(V) * n);
+    memcpy(carry_acc_, blep_acc_ + n, sizeof carry_acc_);
+    memcpy(carry_cho_, blep_cho_ + n, sizeof carry_cho_);
   }
 
   static DP_INLINE void lset_u(uint32_t &x, int, uint32_t v) { x = v; }
@@ -852,12 +857,26 @@ class PadEngine {
   Ctl z_;
   V pw_z_;
 
-  // per-buffer work space (one buffer is at most 64 samples)
-  V buf_acc_[64], buf_t_[64], buf_ph_[64], buf_saw_[64], buf_cho_[64];
-  V buf_u_[64], buf_u3_[64];  // the PWM / choir pulses' second phases
+  // the band-limited steps' tails carried into the next buffer
+  V carry_acc_[kMinBlepTaps], carry_cho_[kMinBlepTaps];
+
+  // per-buffer work space (one buffer is at most 64 samples). Shared by all
+  // engines of a type: they render one after another, and the microKORG 2's
+  // two groups don't each need their own (48 KB unit limit).
+  static V buf_acc_[64], buf_t_[64], buf_ph_[64], buf_saw_[64], buf_cho_[64];
+  static V buf_u_[64], buf_u3_[64];  // the PWM / choir pulses' second phases
   // band-limited step corrections: this buffer, then the tail into the next
-  V blep_acc_[64 + kMinBlepTaps], blep_cho_[64 + kMinBlepTaps];
+  static V blep_acc_[64 + kMinBlepTaps], blep_cho_[64 + kMinBlepTaps];
 };
+template <class V> V PadEngine<V>::buf_acc_[64];
+template <class V> V PadEngine<V>::buf_t_[64];
+template <class V> V PadEngine<V>::buf_ph_[64];
+template <class V> V PadEngine<V>::buf_saw_[64];
+template <class V> V PadEngine<V>::buf_cho_[64];
+template <class V> V PadEngine<V>::buf_u_[64];
+template <class V> V PadEngine<V>::buf_u3_[64];
+template <class V> V PadEngine<V>::blep_acc_[64 + kMinBlepTaps];
+template <class V> V PadEngine<V>::blep_cho_[64 + kMinBlepTaps];
 
 typedef PadEngine<float> DustyPads1;
 typedef PadEngine<v4f> DustyPads4;
